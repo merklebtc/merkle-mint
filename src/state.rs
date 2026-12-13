@@ -7,6 +7,9 @@ pub const CONFIG_SEED: &[u8] = b"config";
 pub const CHAIN_SEED: &[u8] = b"chain";
 pub const MINT_AUTH_SEED: &[u8] = b"mint_auth";
 pub const DEPOSIT_SEED: &[u8] = b"dep";
+/// one per payer: a Bitcoin transaction uploaded in pieces when it is too big to fit in one Solana transaction
+pub const STAGE_SEED: &[u8] = b"stage";
+pub const MAX_STAGE: usize = 400_000;
 
 #[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq)]
 pub struct Config {

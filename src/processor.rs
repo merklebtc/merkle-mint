@@ -2,6 +2,8 @@
 //!   Initialize     admin sets the vault keys, the mint and a Bitcoin checkpoint, once
 //!   SubmitHeaders  anyone extends (or reorganises onto a longer) Bitcoin header chain; every header's
 //!                  link, proof of work, difficulty and timestamp are checked here
+//!   StageTx        anyone uploads a large Bitcoin transaction in pieces into their own stage account
+//!   MintStaged     MintDeposit for a staged transaction; the stage is closed and its rent returned
 //!   MintDeposit    anyone proves a Bitcoin deposit: the transaction is in a block the chain holds with
 //!                  enough confirmations, the output pays the vault address of the owner, and it was never
 //!                  minted before. The program mints exactly the output's sats to the owner.
@@ -14,7 +16,7 @@ use solana_program::{
     account_info::{next_account_info, AccountInfo},
     entrypoint::ProgramResult,
     msg,
-    program::invoke_signed,
+    program::{invoke, invoke_signed},
     program_error::ProgramError,
     program_pack::Pack,
     pubkey::Pubkey,
@@ -32,6 +34,8 @@ pub enum Ix {
     Initialize { base_keys: [[u8; 32]; 3], reserve_owner: Pubkey, min_conf: u32, height: u32, header: Vec<u8>, period_start_time: u32 },
     SubmitHeaders { start_height: u32, headers: Vec<u8> },
     MintDeposit { height: u32, tx: Vec<u8>, index: u32, branch: Vec<[u8; 32]>, vout: u32, owner: Pubkey, reserve: bool },
+    StageTx { offset: u32, bytes: Vec<u8> },
+    MintStaged { height: u32, index: u32, branch: Vec<[u8; 32]>, vout: u32, owner: Pubkey, reserve: bool },
 }
 
 #[repr(u32)]
@@ -45,6 +49,9 @@ pub fn process(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Pr
         Ix::SubmitHeaders { start_height, headers } => submit_headers(program_id, accounts, start_height, &headers),
         Ix::MintDeposit { height, tx, index, branch, vout, owner, reserve } =>
             mint_deposit(program_id, accounts, height, &tx, index, &branch, vout, owner, reserve),
+        Ix::StageTx { offset, bytes } => stage_tx(program_id, accounts, offset, &bytes),
+        Ix::MintStaged { height, index, branch, vout, owner, reserve } =>
+            mint_staged(program_id, accounts, height, index, &branch, vout, owner, reserve),
     }
 }
 
@@ -171,5 +178,56 @@ fn mint_deposit(program_id: &Pubkey, accounts: &[AccountInfo], height: u32, tx: 
     cfg.minted = cfg.minted.saturating_add(out.value);
     cfg.serialize(&mut &mut config.data.borrow_mut()[..])?;
     msg!("minted {} sats for deposit at height {}", out.value, height);
+    Ok(())
+}
+
+fn r32(b: &[u8]) -> usize { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize }
+
+/// accounts: payer (signer), stage, system program. Writes `bytes` at `offset`; offset 0 starts a new transaction.
+fn stage_tx(program_id: &Pubkey, accounts: &[AccountInfo], offset: u32, bytes: &[u8]) -> ProgramResult {
+    let it = &mut accounts.iter();
+    let payer = next_account_info(it)?; let stage = next_account_info(it)?; let sys = next_account_info(it)?;
+    if !payer.is_signer || *sys.key != system_program::id() { return Err(ProgramError::InvalidArgument); }
+    let seeds: &[&[u8]] = &[STAGE_SEED, payer.key.as_ref()];
+    let (key, _) = Pubkey::find_program_address(seeds, program_id);
+    if key != *stage.key { return Err(Err::Account.into()); }
+    let (offset, end) = (offset as usize, offset as usize + bytes.len());
+    if end > MAX_STAGE { return Err(Err::Tx.into()); }
+    let need = 4 + end;
+    if stage.data_len() == 0 {
+        if offset != 0 { return Err(Err::Tx.into()); }
+        create_pda(payer, stage, sys, program_id, seeds, need)?;
+    } else {
+        if stage.owner != program_id { return Err(Err::Account.into()); }
+        if need > stage.data_len() {
+            let rent = Rent::get()?.minimum_balance(need);
+            if rent > stage.lamports() {
+                invoke(&system_instruction::transfer(payer.key, stage.key, rent - stage.lamports()), &[payer.clone(), stage.clone(), sys.clone()])?;
+            }
+            stage.resize(need)?;
+        }
+    }
+    let mut d = stage.data.borrow_mut();
+    let cur = r32(&d[0..4]);
+    let len = if offset == 0 { end } else if offset > cur { return Err(Err::Tx.into()); } else { cur.max(end) };
+    d[4 + offset..4 + end].copy_from_slice(bytes);
+    d[0..4].copy_from_slice(&(len as u32).to_le_bytes());
+    Ok(())
+}
+
+/// MintDeposit with the transaction read from the payer's stage, which is closed afterwards.
+/// accounts: the nine of MintDeposit, then the stage.
+#[allow(clippy::too_many_arguments)]
+fn mint_staged(program_id: &Pubkey, accounts: &[AccountInfo], height: u32, index: u32, branch: &[[u8; 32]], vout: u32, owner: Pubkey, reserve: bool) -> ProgramResult {
+    if accounts.len() < 10 { return Err(ProgramError::NotEnoughAccountKeys); }
+    let payer = &accounts[0]; let stage = &accounts[9];
+    let (key, _) = Pubkey::find_program_address(&[STAGE_SEED, payer.key.as_ref()], program_id);
+    if key != *stage.key || stage.owner != program_id || stage.data_len() < 4 { return Err(Err::Account.into()); }
+    let tx = { let d = stage.data.borrow(); let len = r32(&d[0..4]); if 4 + len > d.len() { return Err(Err::Tx.into()); } d[4..4 + len].to_vec() };
+    mint_deposit(program_id, &accounts[..9], height, &tx, index, branch, vout, owner, reserve)?;
+    let lamports = stage.lamports();
+    **stage.lamports.borrow_mut() = 0;
+    **payer.lamports.borrow_mut() += lamports;
+    stage.resize(0)?;
     Ok(())
 }
